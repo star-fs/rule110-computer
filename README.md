@@ -7,7 +7,7 @@ of Rule 110 generations. The canvas shows the resulting spacetime diagram.
 
 **Live demo:** https://star-fs.github.io/rule110-computer/
 
-It is a sibling of n-sides-GOL and the Hat Fractal Explorer and uses the same UI.
+It is a sibling of [n-sides-GOL](https://github.com/star-fs/n-sides-GOL) and the [Hat Fractal Explorer](https://github.com/star-fs/Aperiodic-Hat-Tiling-Fractal-Explorer) and uses the same UI.
 
 ## Running it
 
