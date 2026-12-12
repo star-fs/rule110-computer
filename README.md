@@ -77,7 +77,7 @@ For the default CPU (64 instructions / 16 bytes):
 
 | | |
 |---|---|
-| Data | 8-bit, 4 registers `r0`–`r3`, reach-around arithmetic |
+| Data | 8-bit, 4 registers `r0`–`r3`, wrap-around arithmetic |
 | CPU size | selectable: ROM 32 / 64 / 128 instructions, RAM 16 or 32 bytes |
 | Circuit | size-dependent, see the table below |
 
@@ -334,3 +334,23 @@ shows the other side: Rule 110 alone, with gliders moving through the ether.
   There is no build step, and no modules.
 
 &copy;opyleft 2026 star morin
+
+## Brainfuck
+
+Task type **Brainfuck (→ CPU)** compiles Brainfuck to the CPU's assembly, which then runs on the
+Rule 110 fabric like any other program, so the host still only copies bits.
+
+- The tape is the RAM: a ring of 16 or 32 cells (the RAM size), 8-bit, wrapping at 256.
+- `#` starts a comment to the end of the line. `# data: 12, 7, 30` preloads the tape from cell 0
+  (like `.data`); `# plot:` and `# out: u16` work as in the other languages.
+- `,` is an error: the CPU has no input.
+- The compiler folds runs (`+++`, `>>>`), tracks the pointer at compile time (a pointer register,
+  r3, is only used when a loop moves the pointer by a net amount), keeps up to 4 cells in
+  registers, and turns `[-]` into a clear and loops like `[->+++<]` into shift-and-add multiplies.
+- When the program halts, the panel shows the reconstructed tape and checks the output against a
+  plain Brainfuck interpreter.
+
+Examples: countdown (6 instructions, 33 cycles), multiply 13 × 11 (9 instructions, 9 cycles) and
+array sum (17 instructions; 33 at 32-byte RAM). Comparisons cost one loop pass per unit in
+Brainfuck, so ports of primes or the sorts would take thousands of cycles; they are not included.
+

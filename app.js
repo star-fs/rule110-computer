@@ -1397,6 +1397,338 @@ function makeScriptTask(src, maxCycles) {
     return t;
 }
 
+// ---------------------------------------------------------------- Brainfuck → CPU compiler
+//
+// Brainfuck runs on the same CPU as the scripts: this compiler turns it into assembly. The tape is
+// the RAM (a ring of RAM_BYTES 8-bit cells that wrap at 256). '#' starts a comment that runs to the
+// end of the line (so comments may contain . and ,); "# data: 12, 7, ..." preloads the tape from
+// cell 0, and the "# plot:" / "# out: u16" comments work as in the other languages. ',' is an
+// error: the CPU has no input.
+//
+// What makes it fit the 64-word ROM:
+//  - runs like +++ or >>> are one operation; the pointer is tracked while compiling, so cells get
+//    fixed addresses and '>' costs nothing. Only a loop that moves the pointer by a net amount
+//    ("dynamic") needs a pointer register (r3) at run time.
+//  - up to 4 tape cells live in registers (3 when r3 is the pointer); a loop that touches few
+//    enough cells keeps them all in registers for its whole run.
+//  - [-] is a clear, and a balanced loop that only adds and steps its own cell by -1 or +1
+//    ([->+<], [->+++>++<<], ...) is a multiply: target += source x k with shifts and adds.
+//  - cells whose value is known (zero at the start, or just set by +++ after a clear) are only
+//    written when they are needed, with LDI.
+// Data cells count as unknown, so programs read their .data from RAM like the assembly ones do.
+
+function parseBF(src) {
+    const data = [], toks = [];
+    src.split('\n').forEach((raw, i) => {
+        const h = raw.indexOf('#');
+        if (h >= 0) {
+            const m = /^#\s*data:\s*(.*)$/i.exec(raw.slice(h).trim());
+            if (m) for (const t of m[1].split(',').map(x => x.trim()).filter(Boolean)) {
+                const v = Number(t);
+                if (!Number.isInteger(v) || v < -128 || v > 255) throw new Error(`line ${i + 1}: bad data value '${t}'`);
+                if (data.length >= RAM_BYTES) throw new Error(`line ${i + 1}: data fills more than the ${RAM_BYTES} tape cells`);
+                data.push(v & 255);
+            }
+            raw = raw.slice(0, h);
+        }
+        for (const ch of raw) if ('+-<>[].,'.includes(ch)) toks.push({ ch, line: i + 1 });
+    });
+    let p = 0;
+    const block = depth => {
+        const out = [];
+        while (p < toks.length) {
+            const { ch, line } = toks[p++];
+            const last = out[out.length - 1];
+            if (ch === '+' || ch === '-') { const n = ch === '+' ? 1 : -1; if (last && last.k === 'add') last.n += n; else out.push({ k: 'add', n }); }
+            else if (ch === '>' || ch === '<') { const n = ch === '>' ? 1 : -1; if (last && last.k === 'move') last.n += n; else out.push({ k: 'move', n }); }
+            else if (ch === '.') out.push({ k: 'out' });
+            else if (ch === ',') throw new Error(`line ${line}: ',' reads input, and this CPU has none; preload the tape with "# data: ..." instead`);
+            else if (ch === '[') out.push({ k: 'loop', line, body: block(depth + 1) });
+            else { if (!depth) throw new Error(`line ${line}: ']' without a matching '['`); return out.filter(n => !((n.k === 'add' || n.k === 'move') && n.n === 0)); }
+        }
+        if (depth) throw new Error(`a '[' is never closed`);
+        return out.filter(n => !((n.k === 'add' || n.k === 'move') && n.n === 0));
+    };
+    const prog = block(0);
+    // classify every loop: dyn = net pointer move (needs the pointer register); clear / mul patterns
+    const classify = nodes => {
+        let d = 0, dyn = false;
+        for (const n of nodes) {
+            if (n.k === 'move') d += n.n;
+            if (n.k !== 'loop') continue;
+            classify(n.body);
+            let net = 0; const adds = new Map(); let simple = true;
+            for (const b of n.body) {
+                if (b.k === 'move') net += b.n;
+                else if (b.k === 'add') adds.set(net, (adds.get(net) || 0) + b.n);
+                else simple = false;
+            }
+            n.dyn = net !== 0 || n.body.some(b => b.k === 'loop' && b.dyn);
+            if (n.dyn) dyn = true;
+            const self = ((adds.get(0) || 0) % 256 + 256) % 256;
+            if (simple && net === 0 && adds.size === 1 && self % 2 === 1) n.pat = 'clear';
+            else if (simple && net === 0 && (self === 1 || self === 255)) {
+                n.pat = 'mul';
+                n.targets = [...adds].filter(([o, k]) => o !== 0 && ((k % 256) + 256) % 256 !== 0)
+                    .map(([o, k]) => [o, ((k * (self === 255 ? 1 : -1)) % 256 + 256) % 256]);
+            }
+            if (n.pat) n.dyn = false;
+        }
+        return dyn;
+    };
+    const dyn = classify(prog) || prog.some(function hasDyn(n) { return n.k === 'loop' && (n.dyn || n.body.some(hasDyn)); });
+    return { prog, data, dyn };
+}
+
+function compileBF(src) {
+    const { prog, data, dyn } = parseBF(src);
+    const R = RAM_BYTES, RP = 3, NREG = dyn ? 3 : 4;
+    const lines = [], key = o => ((o % R) + R) % R;
+    const addr = c => dyn ? `[r${RP}${c ? '+' + c : ''}]` : `[${c}]`;
+    const emit = s => lines.push('      ' + s);
+    let label = 0, tick = 0, d = 0;
+    // register file: each entry is null or { cell, dirty, used }
+    let regs = Array(NREG).fill(null);
+    // known: cell -> true value when known; stale: cells whose RAM copy is out of date and whose
+    // value is known (they are in no register). Every cell is in a register, stale, or up to date in RAM.
+    const known = new Map(), stale = new Set();
+    for (let c = 0; c < R; c++) if (c >= data.length) known.set(c, 0);
+    const regOf = c => regs.findIndex(b => b && b.cell === c);
+    const freeReg = (lock = []) => {
+        let r = regs.findIndex((b, i) => !b && !lock.includes(i));
+        if (r >= 0) return r;
+        let best = -1;
+        regs.forEach((b, i) => { if (!lock.includes(i) && (best < 0 || b.used < regs[best].used)) best = i; });
+        if (best < 0) throw new Error('internal: no register free');
+        evict(best);
+        return best;
+    };
+    const evict = r => { const b = regs[r]; if (b && b.dirty) emit(`ST r${r}, ${addr(b.cell)}`); regs[r] = null; };
+    const bind = (r, cell, dirty) => { regs[r] = { cell, dirty, used: ++tick }; };
+    const load = (cell, lock = [], prefer = -1) => {
+        let r = regOf(cell);
+        if (r >= 0) { regs[r].used = ++tick; return r; }
+        r = prefer >= 0 && !regs[prefer] ? prefer : freeReg(lock);
+        if (known.has(cell)) { emit(`LDI r${r}, ${known.get(cell)}`); bind(r, cell, stale.has(cell)); stale.delete(cell); }
+        else { emit(`LD r${r}, ${addr(cell)}`); bind(r, cell, false); }
+        return r;
+    };
+    const touch = (r, cell) => { regs[r].dirty = true; regs[r].used = ++tick; stale.delete(cell); };
+    const setKnown = (cell, v) => v === undefined ? known.delete(cell) : known.set(cell, ((v % 256) + 256) % 256);
+    const materialize = (x, lock) => {        // write a stale known value back to RAM
+        const r = freeReg(lock);
+        emit(`LDI r${r}, ${known.get(x)}`); emit(`ST r${r}, ${addr(x)}`); stale.delete(x);
+    };
+    const flushAll = () => {
+        regs.forEach((b, r) => { if (b) evict(r); });
+        for (const x of [...stale]) materialize(x, []);
+    };
+
+    // bring the registers to exactly the bindings in want (cell -> register), everything else in RAM
+    const trans = want => {
+        const wantRegs = [...want.values()];
+        regs.forEach((b, r) => {
+            if (!b) return;
+            const w = want.get(b.cell);
+            if (w === r || w !== undefined) return;
+            evict(r);
+        });
+        for (const x of [...stale]) if (!want.has(x)) {
+            // scratch: a register that is free now and is not holding a wanted cell
+            const r = regs.findIndex(b => !b);
+            if (r >= 0) { emit(`LDI r${r}, ${known.get(x)}`); emit(`ST r${r}, ${addr(x)}`); stale.delete(x); }
+            else { const v = regs.findIndex(b => b); evict(v); emit(`LDI r${v}, ${known.get(x)}`); emit(`ST r${v}, ${addr(x)}`); stale.delete(x); }
+        }
+        // parallel move of wanted cells that sit in the wrong register
+        for (let guard = 0; guard < 16; guard++) {
+            const pend = regs.map((b, r) => b && want.get(b.cell) !== undefined && want.get(b.cell) !== r ? r : -1).filter(r => r >= 0);
+            if (!pend.length) break;
+            const ready = pend.find(r => !regs[want.get(regs[r].cell)]);
+            if (ready !== undefined) { const dst = want.get(regs[ready].cell); emit(`MOV r${dst}, r${ready}`); regs[dst] = regs[ready]; regs[ready] = null; }
+            else evict(pend[0]);                // a cycle: spill one, it is reloaded below
+        }
+        for (const [cell, r] of want) if (!regs[r] || regs[r].cell !== cell) { if (regs[r]) evict(r); load(cell, wantRegs, r); }
+        void wantRegs;
+    };
+
+    const cellsOf = (nodes, base, set, wr) => {
+        let o = base;
+        for (const n of nodes) {
+            if (n.k === 'move') o += n.n;
+            else if (n.k === 'add') { set.add(key(o)); wr.add(key(o)); }
+            else if (n.k === 'out') set.add(key(o));
+            else if (n.k === 'loop') {
+                set.add(key(o));
+                if (n.pat === 'clear') wr.add(key(o));
+                else if (n.pat === 'mul') { wr.add(key(o)); for (const [t] of n.targets) { set.add(key(o + t)); wr.add(key(o + t)); } }
+                else cellsOf(n.body, o, set, wr);
+            }
+        }
+        return o;
+    };
+
+    // dst += src * f (mod 256), using shifts and adds; tmp registers come from outside lock
+    const addMul = (dst, src, f, lock) => {
+        const neg = f > 128, g = neg ? 256 - f : f, op = neg ? 'SUB' : 'ADD';
+        if (g <= 4) { for (let i = 0; i < g; i++) emit(`${op} r${dst}, r${src}`); return; }
+        const t = freeReg([...lock, dst, src]);
+        emit(`MOV r${t}, r${src}`);
+        const bits = g.toString(2);
+        for (const b of bits.slice(1)) { emit(`ADD r${t}, r${t}`); if (b === '1') emit(`ADD r${t}, r${src}`); }
+        emit(`${op} r${dst}, r${t}`);
+    };
+
+    const gen = nodes => {
+        for (const n of nodes) {
+            const c = key(d);
+            if (n.k === 'move') d += n.n;
+            else if (n.k === 'add') {
+                const r = regOf(c);
+                if (r >= 0) { emit(`ADDI r${r}, ${((n.n % 256) + 256) % 256 > 127 ? ((n.n % 256) + 256) % 256 - 256 : ((n.n % 256) + 256) % 256}`); touch(r, c); setKnown(c, known.has(c) ? known.get(c) + n.n : undefined); }
+                else if (known.has(c)) { setKnown(c, known.get(c) + n.n); stale.add(c); }
+                else { const r2 = load(c); emit(`ADDI r${r2}, ${((n.n % 256) + 256) % 256 > 127 ? ((n.n % 256) + 256) % 256 - 256 : ((n.n % 256) + 256) % 256}`); touch(r2, c); }
+            }
+            else if (n.k === 'out') { const r = load(c); emit(`OUT r${r}`); }
+            else if (n.pat === 'clear') { const r = regOf(c); if (r >= 0) regs[r] = null; setKnown(c, 0); stale.add(c); }
+            else if (n.pat === 'mul') {
+                if (known.get(c) === 0) continue;
+                const rs = load(c);
+                const targets = n.targets.map(([o, f]) => [key(d + o), f]);
+                if (targets.length === 1 && targets[0][1] === 1 && known.get(targets[0][0]) === 0 && regOf(targets[0][0]) < 0) {
+                    const t = targets[0][0];                   // a plain move into a zero cell: just rename the register
+                    regs[rs] = { cell: t, dirty: true, used: ++tick }; stale.delete(t); setKnown(t, undefined);
+                } else {
+                    for (const [t, f] of targets) {
+                        let rt;
+                        if (known.get(t) === 0 && f <= 128 && regOf(t) < 0) {
+                            rt = freeReg([rs]);
+                            emit(`MOV r${rt}, r${rs}`);
+                            for (const b of f.toString(2).slice(1)) { emit(`ADD r${rt}, r${rt}`); if (b === '1') emit(`ADD r${rt}, r${rs}`); }
+                            bind(rt, t, true); stale.delete(t);
+                        } else { rt = load(t, [rs]); addMul(rt, rs, f, [rs, rt]); touch(rt, t); }
+                        setKnown(t, undefined);
+                    }
+                    regs[rs] = null;
+                }
+                setKnown(c, 0); stale.add(c);
+            }
+            else if (n.dyn) {
+                flushAll(); known.clear();
+                if (key(d)) emit(`ADDI r${RP}, ${key(d)}`);
+                d = 0;
+                const rc = load(0), top = `b${++label}`, end = `e${label}`;
+                emit(`JZ r${rc}, ${end}`); lines.push(`${top}:`);
+                gen(n.body);
+                flushAll(); known.clear();
+                if (key(d)) emit(`ADDI r${RP}, ${key(d)}`);
+                d = 0;
+                load(0, [], rc);
+                emit(`JNZ r${rc}, ${top}`); lines.push(`${end}:`);
+                setKnown(0, 0);
+            } else {
+                if (known.get(c) === 0) continue;               // never entered
+                const cells = new Set([c]), wr = new Set();
+                cellsOf(n.body, d, cells, wr);
+                const keep = cells.size <= NREG ? [...cells] : [c];
+                // registers for the pinned cells: keep where they are, else free ones
+                const want = new Map(), taken = new Set();
+                for (const x of keep) { const r = regOf(x); if (r >= 0) { want.set(x, r); taken.add(r); } }
+                for (const x of keep) if (!want.has(x)) {
+                    let r = regs.findIndex((b, i) => !b && !taken.has(i));
+                    if (r < 0) r = regs.findIndex((b, i) => !taken.has(i) && !keep.includes(b.cell));
+                    want.set(x, r); taken.add(r);
+                }
+                const enterNonzero = known.has(c) && known.get(c) !== 0;
+                trans(want);
+                for (const x of wr) { setKnown(x, undefined); const r = regOf(x); if (r >= 0) regs[r].dirty = true; }
+                const rc = want.get(c), top = `b${++label}`, end = `e${label}`;
+                if (!enterNonzero) emit(`JZ r${rc}, ${end}`);
+                lines.push(`${top}:`);
+                gen(n.body);
+                trans(want);
+                for (const x of wr) { setKnown(x, undefined); const r = regOf(x); if (r >= 0) regs[r].dirty = true; }
+                emit(`JNZ r${rc}, ${top}`); lines.push(`${end}:`);
+                setKnown(c, 0);
+            }
+        }
+    };
+    gen(prog);
+    emit('HALT');
+    // where every cell's true value is when the program halts (for the tape readout)
+    const final = { regs: regs.map(b => b && b.cell), stale: [...stale].map(x => [x, known.get(x)]), dyn, d };
+    const asm = (data.length ? `      .data ${data.join(', ')}\n` : '') + lines.join('\n');
+    return { asm, final, data, size: lines.filter(l => !l.endsWith(':')).length, dyn };
+}
+
+// plain Brainfuck interpreter over the same ring tape, for checking the compiler's output
+function bfInterp(src, ring, maxSteps = 5e6) {
+    const { prog, data } = parseBF(src);
+    const tape = new Uint8Array(ring); tape.set(data);
+    const out = []; let p = 0, steps = 0;
+    const run = nodes => {
+        for (const n of nodes) {
+            if (++steps > maxSteps) throw new Error('step limit');
+            if (n.k === 'add') tape[p] = (tape[p] + n.n) & 255;
+            else if (n.k === 'move') p = ((p + n.n) % ring + ring) % ring;
+            else if (n.k === 'out') out.push(tape[p]);
+            else while (tape[p]) run(n.body);
+        }
+    };
+    run(prog);
+    return { out, tape, p };
+}
+
+// Brainfuck runs as a CPU program: the task is the CPU task plus a tape readout and a check of the
+// output against the plain interpreter above.
+function makeBFTask(src, maxCycles) {
+    const { asm, final, size, dyn } = compileBF(src);
+    let t;
+    try { t = makeCpuTask(asm, maxCycles); } catch (err) { err.asm = asm; throw err; }
+    let ref = null;
+    try { ref = bfInterp(src, RAM_BYTES, 2e6).out; } catch { /* too long to check */ }
+    const base = t.report;
+    t.asm = asm;
+    t.title = `Brainfuck → CPU · ${size}/${ROM_WORDS} instructions · tape of ${RAM_BYTES} cells${dyn ? ' · pointer in r3' : ''}`;
+    t.report = st => {
+        const s = t.s, tape = s.ram.slice(), b = dyn ? s.R[3] : 0;
+        // at HALT the compiler knows which cells still sit in registers or were never written back
+        if (s.halted) {
+            final.stale.forEach(([x, v]) => { tape[(b + x) % RAM_BYTES] = v; });
+            final.regs.forEach((x, i) => { if (x !== null && x !== undefined) tape[(b + x) % RAM_BYTES] = s.R[i]; });
+        }
+        const lines = [`tape  ${tape.join(' ')}${s.halted ? '' : '  (RAM only; cells held in registers show at HALT)'}`];
+        if (s.halted && ref) lines.push(ref.join(' ') === t.out.join(' ') ? `Brainfuck reference: ✓ same output (${ref.length} bytes)` : `Brainfuck reference: ✗ expected ${ref.join(' ')}`);
+        return [...lines, base(st)].join('\n');
+    };
+    return t;
+}
+
+const BF_PROGRAMS = {
+    countdown: `# count down from 10: print, step down, repeat while the cell is not 0
+++++++++++ [.-] .`,
+    mul: `# 13 x 11: the loop adds 11 to cell 1 once for each count of cell 0.
+# The compiler spots this multiply loop and does it with shifts and adds.
++++++++++++++ [>+++++++++++<-] > .`,
+    sum: `# sum of an array: the data line preloads the tape like .data does in
+# assembly; each [>+<-]> adds a cell into the next, so the running total
+# walks to the last cell. Prints 100.
+# data: 12, 7, 30, 1, 22, 9, 15, 4
+[>+<-]> [>+<-]> [>+<-]> [>+<-]> [>+<-]> [>+<-]> [>+<-]> .`,
+};
+// 32-byte RAM variants (names not listed are shared)
+const BF_PROGRAMS_32 = {
+    sum: `# sum of an array of 16 (the tape is 32 cells): each [>+<-]> adds a cell
+# into the next, so the running total walks to the last cell. Prints 206.
+# data: 12, 7, 30, 1, 22, 9, 15, 4, 8, 21, 13, 2, 27, 11, 19, 5
+[>+<-]> [>+<-]> [>+<-]> [>+<-]> [>+<-]> [>+<-]> [>+<-]> [>+<-]>
+[>+<-]> [>+<-]> [>+<-]> [>+<-]> [>+<-]> [>+<-]> [>+<-]> .`,
+};
+const BF_LABELS = {
+    countdown: 'Countdown 10 → 0',
+    mul: 'Multiply 13 × 11',
+    sum: { 16: 'Array sum (# data)', 32: 'Array sum of 16 (# data)' },
+};
+
 // ---------------------------------------------------------------- classic free run (pure Rule 110, no host)
 //
 // The textbook spacetime diagram: one row, evolved generation after generation by Rule 110 alone.
@@ -1929,6 +2261,11 @@ function compile() {
             try { task = makeScriptTask($('input-script').value, Math.max(1, parseInt($('input-max-cycles-script').value, 10) || 1)); }
             finally { const asm = task ? task.asm : null; $('compiled-asm').textContent = asm || ''; $('compiled-size').textContent = task ? task.size : '—'; }
         }
+        else if (kind === 'bf') {
+            $('compiled-asm-bf').textContent = '';
+            try { task = makeBFTask($('input-bf').value, Math.max(1, parseInt($('input-max-cycles-bf').value, 10) || 1)); }
+            finally { $('compiled-asm-bf').textContent = task ? task.asm : ''; $('compiled-size-bf').textContent = task ? task.size : '—'; }
+        }
         else if (kind === 'cpu') task = makeCpuTask($('input-program').value, Math.max(1, parseInt($('input-max-cycles').value, 10) || 1));
         else if (kind === 'arith') task = makeArithTask($('select-op').value, +$('select-bits').value, Number($('input-a').value), Number($('input-b').value));
         else if (kind === 'classic') task = makeClassicTask({
@@ -1942,7 +2279,7 @@ function compile() {
         state.outFormat = task.type === 'cpu' ? outFormat() : null;
     } catch (err) {
         state.error = err.message;
-        if (err.asm) $('compiled-asm').textContent = err.asm;
+        if (err.asm) $(kind === 'bf' ? 'compiled-asm-bf' : 'compiled-asm').textContent = err.asm;
         state.task = state.fab = null; state.dirty = true;
     }
     updateReadouts(); updateStatus();
@@ -1956,14 +2293,16 @@ const withRandoms = text => text.replace(/\$RAND/g, () => Math.floor(Math.random
 
 const PLOT_COLORS = ['#0284c7', '#ec4899'];
 let plotState = { key: '', hover: -1 };
+// the source text of the selected language task (its comments carry plot: and out:)
+const taskSource = () => $({ script: 'input-script', bf: 'input-bf' }[$('select-task').value] || 'input-program').value;
 function plotNames() {
-    const src = $('select-task').value === 'script' ? $('input-script').value : $('input-program').value;
+    const src = taskSource();
     const m = /(?:\/\/|;|#)\s*plot:\s*([^\n]+)/i.exec(src);
     return m ? m[1].split(',').map(x => x.trim()).filter(Boolean).slice(0, PLOT_COLORS.length) : ['OUT'];
 }
 // an "out: u16" comment means OUT bytes come in (high, low) pairs that form 16-bit numbers
 function outFormat() {
-    const src = $('select-task').value === 'script' ? $('input-script').value : $('input-program').value;
+    const src = taskSource();
     return /(?:\/\/|;|#)\s*out:\s*u16\b/i.test(src) ? 'u16' : null;
 }
 const pairU16 = out => { const v = []; for (let i = 0; i + 1 < out.length; i += 2) v.push(out[i] * 256 + out[i + 1]); return v; };
@@ -2002,7 +2341,7 @@ function drawOutPlot(force) {
     }
 }
 
-function showTaskPanel() { for (const k of ['script', 'cpu', 'arith', 'expr', 'classic']) $(`panel-${k}`).classList.toggle('hidden', $('select-task').value !== k); }
+function showTaskPanel() { for (const k of ['script', 'bf', 'cpu', 'arith', 'expr', 'classic']) $(`panel-${k}`).classList.toggle('hidden', $('select-task').value !== k); }
 
 // keep the static "64 instructions / 16-byte RAM" texts in the panels in sync with the CPU size
 function updateSizeTexts() {
@@ -2032,11 +2371,13 @@ function fillExampleSelect(sel, labels) {
 }
 // Which example (if any) currently sits in each textarea, so switching RAM size can
 // substitute the matching version without clobbering a hand-typed program.
-const exampleLoaded = { program: null, script: null };
+const exampleLoaded = { program: null, script: null, bf: null };
 function setExample(kind) {
-    const [sel, ta, base, ext] = kind === 'program'
-        ? [$('select-program'), $('input-program'), PROGRAMS, PROGRAMS_32]
-        : [$('select-script'), $('input-script'), SCRIPTS, SCRIPTS_32];
+    const [sel, ta, base, ext] = {
+        program: [$('select-program'), $('input-program'), PROGRAMS, PROGRAMS_32],
+        script: [$('select-script'), $('input-script'), SCRIPTS, SCRIPTS_32],
+        bf: [$('select-bf'), $('input-bf'), BF_PROGRAMS, BF_PROGRAMS_32],
+    }[kind];
     ta.value = withRandoms(exampleText(base, ext, sel.value));
     exampleLoaded[kind] = sel.value;
 }
@@ -2087,6 +2428,8 @@ function setupEvents() {
     $('btn-load-script').onclick = () => { setExample('script'); compile(); };
     $('input-program').oninput = () => { exampleLoaded.program = null; };
     $('input-script').oninput = () => { exampleLoaded.script = null; };
+    $('btn-load-bf').onclick = () => { setExample('bf'); compile(); };
+    $('input-bf').oninput = () => { exampleLoaded.bf = null; };
     for (const id of ['select-classic-start', 'select-classic-edge', 'input-classic-width', 'input-classic-gens', 'input-classic-pattern', 'input-classic-density']) $(id).onchange = compile;
     $('select-classic-style').onchange = e => { state.classicStyle = e.target.value; invalidatePaint(); };
     $('btn-load-expr').onclick = () => { $('input-expr').value = EXPRS[$('select-expr').value]; compile(); };
@@ -2108,6 +2451,8 @@ function setupEvents() {
         fillExampleSelect($('select-script'), SCRIPT_LABELS);
         if (exampleLoaded.program) setExample('program');   // substitute the version for the new size
         if (exampleLoaded.script) setExample('script');
+        fillExampleSelect($('select-bf'), BF_LABELS);
+        if (exampleLoaded.bf) setExample('bf');
         updateSizeTexts();
         compile();
     };
@@ -2182,6 +2527,8 @@ function init() {
     fillExampleSelect($('select-script'), SCRIPT_LABELS);
     setExample('program');
     setExample('script');
+    fillExampleSelect($('select-bf'), BF_LABELS);
+    setExample('bf');
     $('input-expr').value = EXPRS.adder;
     updateSizeTexts();
     showTaskPanel();

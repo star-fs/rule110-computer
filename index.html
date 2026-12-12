@@ -46,6 +46,7 @@
                     Task type:
                     <select id="select-task">
                         <option value="script">Script (JavaScript-style → CPU)</option>
+                        <option value="bf">Brainfuck (→ CPU)</option>
                         <option value="cpu">CPU assembly (8-bit, 4 registers)</option>
                         <option value="arith">Arithmetic (A op B)</option>
                         <option value="expr">Boolean expressions (truth table)</option>
@@ -85,6 +86,36 @@ the compiler moves variables to RAM to free them.
                     <details class="readout asm-details" open><summary>Compiled assembly (<span id="compiled-size">—</span>/<span class="rom-note">64</span> instructions)</summary><pre id="compiled-asm"></pre></details>
                     <label>
                         Max cycles: <input type="number" id="input-max-cycles-script" value="20000" min="1">
+                    </label>
+                </div>
+
+                <div id="panel-bf" class="control-group hidden">
+                    <div class="button-row">
+                        <select id="select-bf"></select>
+                        <button id="btn-load-bf">Load</button>
+                    </div>
+                    <label>
+                        Brainfuck:
+                        <textarea id="input-bf" rows="10" spellcheck="false" wrap="off"></textarea>
+                    </label>
+                    <details class="readout">
+                        <summary>Language</summary>
++ -    add to the cell (8-bit, wraps at 256)
+&gt; &lt;    move the pointer; the tape is the RAM:
+       <span class="ram-size">16-byte RAM</span>, a ring of cells
+[ ]    loop while the cell is not 0
+.      OUT the cell
+,      not available: the CPU has no input
+# ...  comment to the end of the line
+# data: 12, 7, 30   preload the tape from cell 0
+# plot: a, b   /   # out: u16   as in the other languages
+Compiled, not interpreted: runs like +++ are one
+instruction, [-] is a clear, [-&gt;++&lt;] is a multiply,
+and up to 4 cells are kept in registers.
+                    </details>
+                    <details class="readout asm-details" open><summary>Compiled assembly (<span id="compiled-size-bf">—</span>/<span class="rom-note">64</span> instructions)</summary><pre id="compiled-asm-bf"></pre></details>
+                    <label>
+                        Max cycles: <input type="number" id="input-max-cycles-bf" value="20000" min="1">
                     </label>
                 </div>
 
