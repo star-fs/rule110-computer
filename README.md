@@ -7,6 +7,8 @@ of Rule 110 generations. The canvas shows the resulting spacetime diagram.
 
 **Live demo:** https://star-fs.github.io/rule110-computer/
 
+![Rule 110 Computer running the Fibonacci (16-bit) example on the CPU](screenshot.png)
+
 It is a sibling of [n-sides-GOL](https://github.com/star-fs/n-sides-GOL) and the [Hat Fractal Explorer](https://github.com/star-fs/Aperiodic-Hat-Tiling-Fractal-Explorer) and uses the same UI.
 
 ## Running it
