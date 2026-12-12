@@ -5,6 +5,8 @@ update. You write a program (in a small JavaScript-style language or in
 assembly), it runs on an 8-bit CPU with RAM, and that CPU is built entirely out
 of Rule 110 generations. The canvas shows the resulting spacetime diagram.
 
+**Live demo:** https://star-fs.github.io/rule110-computer/
+
 It is a sibling of n-sides-GOL and the Hat Fractal Explorer and uses the same UI.
 
 ## Running it
